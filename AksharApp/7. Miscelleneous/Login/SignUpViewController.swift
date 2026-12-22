@@ -73,9 +73,28 @@ class SignUpViewController: UIViewController, UITextFieldDelegate {
         
         guard password.count >= 6 else { showAlert("Password must be at least 6 characters."); return }
         guard password == confirm  else { showAlert("Passwords do not match."); return }
-        
+
+        ParentalGateManager.shared.authorize(action: .createAccount, from: self) { [weak self] authorized in
+            guard let self, authorized else { return }
+            self.performAccountCreation(
+                email: email,
+                name: name,
+                ageText: ageText,
+                password: password,
+                sender: sender
+            )
+        }
+    }
+
+    private func performAccountCreation(
+        email: String,
+        name: String,
+        ageText: String,
+        password: String,
+        sender: UIButton
+    ) {
         sender.isEnabled = false
-        
+
         Auth.auth().createUser(withEmail: email, password: password) { [weak self] result, error in
             guard let self else { return }
             DispatchQueue.main.async {

@@ -211,109 +211,11 @@ class SpinWheelViewController: UIViewController {
 //        }
 //    }
     
-    private func shakeView(_ view: UIView) {
-
-        let animation = CAKeyframeAnimation(keyPath: "transform.translation.x")
-        animation.values = [-12, 12, -10, 10, -6, 6, -3, 3, 0]
-        animation.duration = 0.4
-        animation.timingFunction = CAMediaTimingFunction(name: .linear)
-
-        view.layer.add(animation, forKey: "shake")
-    }
-    
-    @objc private func handleOverlayTap(_ sender: UITapGestureRecognizer) {
-
-        guard let overlay = sender.view else { return }
-
-        let location = sender.location(in: overlay)
-
-        if let card = overlay.subviews.first {
-            if !card.frame.contains(location) {
-                overlay.removeFromSuperview()
-            }
-        }
-    }
-    
     private func showParentGate() {
-
-        let overlay = UIView(frame: view.bounds)
-        overlay.backgroundColor = UIColor.black.withAlphaComponent(0.4)
-
-        let card = UIView()
-        card.backgroundColor = .white
-        card.layer.cornerRadius = 32
-        card.layer.borderWidth = 3
-        card.layer.borderColor = UIColor.systemYellow.cgColor
-        card.translatesAutoresizingMaskIntoConstraints = false
-
-        let title = UILabel()
-        title.text = "Parent Permission Required"
-        title.font = UIFont(name: "ArialRoundedMTBold", size: 23)
-        title.textColor = .brown
-        title.textAlignment = .center
-        title.translatesAutoresizingMaskIntoConstraints = false
-
-        let question = UILabel()
-        question.text = "What is 12 × 2 ?"
-        question.font = UIFont.systemFont(ofSize: 22, weight: .medium)
-        question.textAlignment = .center
-        question.translatesAutoresizingMaskIntoConstraints = false
-
-        let field = UITextField()
-        field.borderStyle = .roundedRect
-        field.keyboardType = .numberPad
-        field.translatesAutoresizingMaskIntoConstraints = false
-
-        let unlockButton = UIButton(type: .system)
-        unlockButton.setTitle("Unlock", for: .normal)
-        unlockButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 20)
-        unlockButton.translatesAutoresizingMaskIntoConstraints = false
-
-        unlockButton.addAction(UIAction { _ in
-
-            if field.text == "24" {
-                overlay.removeFromSuperview()
-                self.navigateToWordsCategories()
-            } else {
-                self.shakeView(field)
-                field.text = ""
-            }
-
-        }, for: .touchUpInside)
-
-        card.addSubview(title)
-        card.addSubview(question)
-        card.addSubview(field)
-        card.addSubview(unlockButton)
-
-        overlay.addSubview(card)
-        view.addSubview(overlay)
-        
-        let dismissTap = UITapGestureRecognizer(target: self, action: #selector(handleOverlayTap(_:)))
-        overlay.addGestureRecognizer(dismissTap)
-
-        NSLayoutConstraint.activate([
-
-            card.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
-            card.centerYAnchor.constraint(equalTo: overlay.centerYAnchor),
-            card.widthAnchor.constraint(equalToConstant: 400),
-            card.heightAnchor.constraint(equalToConstant: 260),
-
-            title.topAnchor.constraint(equalTo: card.topAnchor, constant: 35),
-            title.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
-            title.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
-
-            question.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 22),
-            question.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 30),
-            question.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -30),
-
-            field.topAnchor.constraint(equalTo: question.bottomAnchor, constant: 26),
-            field.centerXAnchor.constraint(equalTo: card.centerXAnchor),
-            field.widthAnchor.constraint(equalToConstant: 160),
-
-            unlockButton.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 28),
-            unlockButton.centerXAnchor.constraint(equalTo: card.centerXAnchor)
-        ])
+        ParentalGateManager.shared.authorize(action: .choosePhonicsExercise, from: self) { [weak self] authorized in
+            guard let self, authorized else { return }
+            self.navigateToWordsCategories()
+        }
     }
 
 //    @objc private func cardTapped(_ sender: UITapGestureRecognizer) {

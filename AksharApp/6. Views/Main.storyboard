@@ -2314,6 +2314,7 @@
                         <outlet property="deleteAccountButton" destination="IL1-af-TFu" id="5sd-Rm-0PB"/>
                         <outlet property="editProfileButton" destination="Z8U-sX-J6p" id="lga-SG-eAq"/>
                         <outlet property="firstName" destination="jFM-Tu-2GH" id="SyC-HW-Nbl"/>
+                        <outlet property="forgotPINButton" destination="wgp-C5-MYf" id="fPin-B7-Out"/>
                         <outlet property="fridayReminder" destination="JgS-PR-DCJ" id="4Aa-Pa-3vU"/>
                         <outlet property="fridayStreak" destination="6ea-Tl-Geb" id="QsW-cU-vcU"/>
                         <outlet property="gender" destination="eoT-Gq-cce" id="JC0-S3-Uue"/>

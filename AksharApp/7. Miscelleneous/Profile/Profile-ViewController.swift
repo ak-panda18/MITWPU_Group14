@@ -1,6 +1,11 @@
 import UIKit
+import FirebaseCore
 import FirebaseAuth
 import FirebaseFirestore
+import GoogleSignIn
+import AuthenticationServices
+import CryptoKit
+import Security
 import UserNotifications
 import CoreData
 import os.log
@@ -66,6 +71,13 @@ class Profile_ViewController: UIViewController,
     // MARK: - Constants
     private let yellowOn = UIColor(red: 255/255, green: 231/255, blue: 131/255, alpha: 1.0)
     private let whiteOff = UIColor.white
+
+    /// Short-lived synchronous flag set only after passing the mandatory parental gate
+    /// to permit the storyboard `editProfile` segue.
+    private var isAuthorizedEditProfileTransition = false
+
+    /// Fresh raw nonce used exclusively during Sign in with Apple re-authentication for PIN recovery.
+    private var currentAppleReauthNonce: String?
 
     private var dayButtons: [UIButton] {
         [mondayReminder, tuesdayReminder, wednesdayReminder,
@@ -699,34 +711,40 @@ class Profile_ViewController: UIViewController,
     }
 
     @IBAction func logOutTapped(_ sender: UIButton) {
-        let alert = UIAlertController(
-            title: "Log Out",
-            message: "Are you sure you want to log out?",
-            preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Log Out", style: .destructive) { [weak self] _ in
-            guard let self else { return }
-            do {
-                try Auth.auth().signOut()
-                guard let sd = self.view.window?.windowScene?.delegate as? SceneDelegate else { return }
-                sd.showAuthAfterSignOut()
-            } catch {
-                logger.error("ProfileVC: sign out failed – \(error)")
-            }
-        })
-        present(alert, animated: true)
+        ParentalGateManager.shared.authorize(action: .logOut, from: self) { [weak self] authorized in
+            guard let self, authorized else { return }
+            let alert = UIAlertController(
+                title: "Log Out",
+                message: "Are you sure you want to log out?",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Log Out", style: .destructive) { [weak self] _ in
+                guard let self else { return }
+                do {
+                    try Auth.auth().signOut()
+                    guard let sd = self.view.window?.windowScene?.delegate as? SceneDelegate else { return }
+                    sd.showAuthAfterSignOut()
+                } catch {
+                    logger.error("ProfileVC: sign out failed – \(error)")
+                }
+            })
+            self.present(alert, animated: true)
+        }
     }
 
     @IBAction func deleteAccountTapped(_ sender: UIButton) {
-        let alert = UIAlertController(
-            title: "Delete Account",
-            message: "This will permanently delete your account and all progress data. This cannot be undone.",
-            preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Delete", style: .destructive) { [weak self] _ in
-            self?.performAccountDeletion()
-        })
-        present(alert, animated: true)
+        ParentalGateManager.shared.authorize(action: .deleteAccount, from: self) { [weak self] authorized in
+            guard let self, authorized else { return }
+            let alert = UIAlertController(
+                title: "Delete Account",
+                message: "This will permanently delete your account and all progress data. This cannot be undone.",
+                preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Delete", style: .destructive) { [weak self] _ in
+                self?.performAccountDeletion()
+            })
+            self.present(alert, animated: true)
+        }
     }
 
     private func performAccountDeletion() {
@@ -770,42 +788,220 @@ class Profile_ViewController: UIViewController,
     // MARK: - Parental Controls
     @IBAction func setPinButtonTapped(_ sender: UIButton) {
         if UserDefaults.standard.string(forKey: pinKey) != nil {
-            pendingAnalyticsAccess = false
-            performSegue(withIdentifier: "showVerifyPIN", sender: self)
+            ParentalGateManager.shared.authorize(action: .changeAnalyticsPIN, from: self) { [weak self] authorized in
+                guard let self, authorized else { return }
+                self.pendingAnalyticsAccess = false
+                self.performSegue(withIdentifier: "showVerifyPIN", sender: self)
+            }
         } else {
-            performSegue(withIdentifier: "showSetPIN", sender: self)
+            ParentalGateManager.shared.authorize(action: .manageAnalyticsPIN, from: self) { [weak self] authorized in
+                guard let self, authorized else { return }
+                self.performSegue(withIdentifier: "showSetPIN", sender: self)
+            }
         }
     }
 
     @IBAction func forgotPINButtonTapped(_ sender: UIButton) {
-        guard let email = Auth.auth().currentUser?.email else {
-            showAlert("No email address found for this account.")
+        guard UserDefaults.standard.string(forKey: pinKey) != nil else {
+            checkPINStatus()
             return
         }
+
+        // Step 1: Mandatory, non-disableable parental gate must pass BEFORE revealing
+        // any recovery options or initiating account verification.
+        ParentalGateManager.shared.authorize(action: .recoverAnalyticsPIN, from: self) { [weak self] authorized in
+            guard let self, authorized else { return }
+            self.beginVerifiedAnalyticsPINRecovery()
+        }
+    }
+
+    /// Step 2 of Analytics PIN recovery: requires proof of account ownership via
+    /// Firebase re-authentication before clearing the optional Analytics Lock PIN.
+    /// The PIN is NEVER cleared prior to successful verification.
+    private func beginVerifiedAnalyticsPINRecovery() {
+        guard let user = Auth.auth().currentUser else {
+            showAlert("Please sign in to verify your account before resetting the Analytics PIN.")
+            return
+        }
+
+        let providerIDs = Set(user.providerData.map(\.providerID))
+
+        if providerIDs.contains("password"), let email = user.email, !email.isEmpty {
+            presentPasswordReauthForPINReset(user: user, email: email)
+        } else if providerIDs.contains("apple.com") {
+            presentAppleReauthForPINReset()
+        } else if providerIDs.contains("google.com") {
+            presentGoogleReauthForPINReset(user: user)
+        } else {
+            showAlert("Please verify your account by signing out and signing back in before resetting the Analytics PIN.")
+        }
+    }
+
+    private func presentPasswordReauthForPINReset(user: User, email: String) {
         let alert = UIAlertController(
-            title: "Forgot PIN",
-            message: "A reset link will be sent to \(email). Your current PIN will be cleared so you can set a new one.",
-            preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Send Email", style: .default) { [weak self] _ in
+            title: "Verify Account",
+            message: "Enter your account password to clear the optional Analytics Lock PIN.",
+            preferredStyle: .alert
+        )
+        alert.addTextField { textField in
+            textField.placeholder = "Account Password"
+            textField.isSecureTextEntry = true
+            textField.autocorrectionType = .no
+        }
+
+        alert.addAction(UIAlertAction(title: "Verify & Clear PIN", style: .default) { [weak self] _ in
             guard let self else { return }
-            Auth.auth().sendPasswordReset(withEmail: email) { _ in }
-            UserDefaults.standard.removeObject(forKey: self.pinKey)
-            // Clear PIN from Firestore so other devices see it removed too
-            self.infoRef(uid: self.childUID).setData(
-                ["pin": FieldValue.delete()], merge: true
-            ) { error in
-                if let error { logger.error("ProfileVC: forgotPIN Firestore clear failed – \(error)") }
+            let password = alert.textFields?.first?.text ?? ""
+            guard !password.isEmpty else {
+                self.showAlert("Please enter your account password to verify ownership.")
+                return
             }
-            self.checkPINStatus()
-            let confirm = UIAlertController(
-                title: "Email Sent",
-                message: "Check your inbox. Your PIN has been cleared — tap Set PIN to create a new one.",
-                preferredStyle: .alert)
-            confirm.addAction(UIAlertAction(title: "OK", style: .default))
-            self.present(confirm, animated: true)
+
+            let credential = EmailAuthProvider.credential(withEmail: email, password: password)
+            user.reauthenticate(with: credential) { [weak self] _, error in
+                guard let self else { return }
+                DispatchQueue.main.async {
+                    if let error {
+                        logger.warning("ProfileVC: PIN reset password reauth failed – \(error.localizedDescription)")
+                        let code = AuthErrorCode(rawValue: (error as NSError).code)
+                        if code == .networkError {
+                            self.showAlert("No internet connection. Your Analytics PIN was not changed.")
+                        } else {
+                            self.showAlert("Incorrect password. Your Analytics PIN was not changed.")
+                        }
+                        return
+                    }
+                    self.clearAnalyticsPINAfterVerifiedOwnership()
+                }
+            }
+        })
+
+        alert.addAction(UIAlertAction(title: "Send Password Reset Email", style: .default) { [weak self] _ in
+            guard let self else { return }
+            // Sending a password reset email does NOT clear the PIN immediately.
+            // The parent must reset their password and then verify ownership above.
+            Auth.auth().sendPasswordReset(withEmail: email) { [weak self] error in
+                guard let self else { return }
+                DispatchQueue.main.async {
+                    if let error {
+                        logger.error("ProfileVC: password reset email failed – \(error)")
+                        self.showAlert("Unable to send password reset email. Please check your connection and try again.")
+                    } else {
+                        self.showAlert("A password reset link has been sent to your account email. After updating your password, return here and verify your password to clear the Analytics PIN.")
+                    }
+                }
+            }
+        })
+
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func presentAppleReauthForPINReset() {
+        let alert = UIAlertController(
+            title: "Verify Account",
+            message: "Sign in with Apple to verify your account and clear the optional Analytics Lock PIN.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Continue", style: .default) { [weak self] _ in
+            self?.startAppleReauthentication()
         })
         present(alert, animated: true)
+    }
+
+    private func startAppleReauthentication() {
+        guard let nonce = randomReauthNonceString() else {
+            currentAppleReauthNonce = nil
+            showAlert("Unable to start Apple verification. Please try again.")
+            return
+        }
+        currentAppleReauthNonce = nonce
+
+        let request = ASAuthorizationAppleIDProvider().createRequest()
+        request.requestedScopes = []
+        request.nonce = sha256Reauth(nonce)
+
+        let controller = ASAuthorizationController(authorizationRequests: [request])
+        controller.delegate = self
+        controller.presentationContextProvider = self
+        controller.performRequests()
+    }
+
+    private func presentGoogleReauthForPINReset(user: User) {
+        let alert = UIAlertController(
+            title: "Verify Account",
+            message: "Sign in with Google to verify your account and clear the optional Analytics Lock PIN.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Continue", style: .default) { [weak self] _ in
+            guard let self,
+                  let clientID = FirebaseApp.app()?.options.clientID else { return }
+            GIDSignIn.sharedInstance.configuration = GIDConfiguration(clientID: clientID)
+            GIDSignIn.sharedInstance.signIn(withPresenting: self) { [weak self] result, error in
+                guard let self else { return }
+                DispatchQueue.main.async {
+                    if let error {
+                        let nsError = error as NSError
+                        if nsError.code == GIDSignInError.canceled.rawValue { return }
+                        self.showAlert("Google verification failed. Your Analytics PIN was not changed.")
+                        return
+                    }
+                    guard let googleUser = result?.user,
+                          let idToken = googleUser.idToken?.tokenString else {
+                        self.showAlert("Google verification failed. Your Analytics PIN was not changed.")
+                        return
+                    }
+                    let credential = GoogleAuthProvider.credential(
+                        withIDToken: idToken,
+                        accessToken: googleUser.accessToken.tokenString
+                    )
+                    user.reauthenticate(with: credential) { [weak self] _, reauthError in
+                        guard let self else { return }
+                        DispatchQueue.main.async {
+                            if let reauthError {
+                                logger.warning("ProfileVC: Google PIN reset reauth failed – \(reauthError.localizedDescription)")
+                                self.showAlert("Account verification failed. Please sign in with the same Google account.")
+                                return
+                            }
+                            self.clearAnalyticsPINAfterVerifiedOwnership()
+                        }
+                    }
+                }
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    private func clearAnalyticsPINAfterVerifiedOwnership() {
+        UserDefaults.standard.removeObject(forKey: pinKey)
+        infoRef(uid: childUID).setData(
+            ["pin": FieldValue.delete()], merge: true
+        ) { error in
+            if let error { logger.error("ProfileVC: verified PIN clear Firestore failed – \(error)") }
+        }
+        checkPINStatus()
+        let confirm = UIAlertController(
+            title: "Analytics PIN Cleared",
+            message: "Your optional Analytics Lock PIN has been cleared. Tap Set PIN anytime to create a new one.",
+            preferredStyle: .alert
+        )
+        confirm.addAction(UIAlertAction(title: "OK", style: .default))
+        present(confirm, animated: true)
+    }
+
+    private func randomReauthNonceString(length: Int = 32) -> String? {
+        var randomBytes = [UInt8](repeating: 0, count: length)
+        let status = SecRandomCopyBytes(kSecRandomDefault, randomBytes.count, &randomBytes)
+        guard status == errSecSuccess else { return nil }
+        let charset = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVXYZabcdefghijklmnopqrstuvwxyz-._")
+        return String(randomBytes.map { charset[Int($0) % charset.count] })
+    }
+
+    private func sha256Reauth(_ input: String) -> String {
+        let hashed = SHA256.hash(data: Data(input.utf8))
+        return hashed.compactMap { String(format: "%02x", $0) }.joined()
     }
 
     // pinKey is still used for UserDefaults as a local cache.
@@ -847,6 +1043,19 @@ class Profile_ViewController: UIViewController,
     }
 
     // MARK: - Segue
+    override func shouldPerformSegue(withIdentifier identifier: String, sender: Any?) -> Bool {
+        if identifier == "editProfile" && !isAuthorizedEditProfileTransition {
+            ParentalGateManager.shared.authorize(action: .editPersonalInfo, from: self) { [weak self] authorized in
+                guard let self, authorized else { return }
+                self.isAuthorizedEditProfileTransition = true
+                defer { self.isAuthorizedEditProfileTransition = false }
+                self.performSegue(withIdentifier: "editProfile", sender: self)
+            }
+            return false
+        }
+        return true
+    }
+
     override func prepare(for segue: UIStoryboardSegue, sender: Any?) {
         if segue.identifier == "editProfile" {
             let dest   = segue.destination
@@ -865,7 +1074,7 @@ class Profile_ViewController: UIViewController,
         } else if segue.identifier == "showSetPIN",
                   let vc = segue.destination as? SetPIN_ViewController {
             vc.delegate      = self
-            vc.isChangingPIN = false
+            vc.isChangingPIN = UserDefaults.standard.string(forKey: pinKey) != nil
             vc.pinStorageKey = pinKey
 
         } else if segue.identifier == "showVerifyPIN",
@@ -901,6 +1110,63 @@ class Profile_ViewController: UIViewController,
         ) { error in
             if let error { logger.error("ProfileVC: didSetPIN Firestore write failed – \(error)") }
         }
+    }
+}
+
+// MARK: - Apple Re-Authentication for Verified PIN Recovery
+extension Profile_ViewController: ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding {
+
+    func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        if let window = view.window { return window }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if let window = scenes.compactMap({ $0.windows.first }).first { return window }
+        if let scene = scenes.first { return UIWindow(windowScene: scene) }
+        preconditionFailure("Profile_ViewController requires an active UIWindowScene for Apple verification")
+    }
+
+    func authorizationController(
+        controller: ASAuthorizationController,
+        didCompleteWithAuthorization authorization: ASAuthorization
+    ) {
+        guard let appleIDCredential = authorization.credential as? ASAuthorizationAppleIDCredential,
+              let rawNonce = currentAppleReauthNonce,
+              let tokenData = appleIDCredential.identityToken,
+              let idTokenString = String(data: tokenData, encoding: .utf8),
+              let user = Auth.auth().currentUser else {
+            currentAppleReauthNonce = nil
+            showAlert("Apple verification failed. Your Analytics PIN was not changed.")
+            return
+        }
+        currentAppleReauthNonce = nil
+
+        let credential = OAuthProvider.appleCredential(
+            withIDToken: idTokenString,
+            rawNonce: rawNonce,
+            fullName: appleIDCredential.fullName
+        )
+
+        user.reauthenticate(with: credential) { [weak self] _, error in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                if let error {
+                    logger.warning("ProfileVC: Apple PIN reset reauth failed – \(error.localizedDescription)")
+                    self.showAlert("Apple verification failed. Your Analytics PIN was not changed.")
+                    return
+                }
+                self.clearAnalyticsPINAfterVerifiedOwnership()
+            }
+        }
+    }
+
+    func authorizationController(
+        controller: ASAuthorizationController,
+        didCompleteWithError error: Error
+    ) {
+        currentAppleReauthNonce = nil
+        if let authError = error as? ASAuthorizationError, authError.code == .canceled {
+            return
+        }
+        showAlert("Apple verification failed. Your Analytics PIN was not changed.")
     }
 }
 

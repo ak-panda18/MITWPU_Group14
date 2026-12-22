@@ -75,6 +75,15 @@ class SignInViewController: UIViewController, UITextFieldDelegate {
         guard childManager != nil else { return }
         guard let clientID = FirebaseApp.app()?.options.clientID else { return }
 
+        // Google Sign-In opens an embedded Safari web view (ASWebAuthenticationSession)
+        // containing external Google web links, so it must be gated by the mandatory parental gate.
+        ParentalGateManager.shared.authorize(action: .googleSignIn, from: self) { [weak self] authorized in
+            guard let self, authorized else { return }
+            self.startGoogleSignIn(clientID: clientID, sender: sender)
+        }
+    }
+
+    private func startGoogleSignIn(clientID: String, sender: UIButton) {
         let config = GIDConfiguration(clientID: clientID)
         GIDSignIn.sharedInstance.configuration = config
 
@@ -122,6 +131,13 @@ class SignInViewController: UIViewController, UITextFieldDelegate {
     @IBAction func appleSignInTapped(_ sender: UIButton) {
         guard childManager != nil else { return }
 
+        ParentalGateManager.shared.authorize(action: .appleSignIn, from: self) { [weak self] authorized in
+            guard let self, authorized else { return }
+            self.startAppleSignIn(sender: sender)
+        }
+    }
+
+    private func startAppleSignIn(sender: UIButton) {
         // Fresh nonce for every request — never reuse.
         guard let nonce = randomNonceString() else {
             currentNonce = nil
@@ -181,6 +197,13 @@ class SignInViewController: UIViewController, UITextFieldDelegate {
 
     // MARK: - Forgot Password
     @IBAction func forgotPasswordButton(_ sender: UIButton) {
+        ParentalGateManager.shared.authorize(action: .forgotPassword, from: self) { [weak self] authorized in
+            guard let self, authorized else { return }
+            self.presentForgotPasswordAlert()
+        }
+    }
+
+    private func presentForgotPasswordAlert() {
         let alert = UIAlertController(
             title: "Reset Password",
             message: "Enter your email to receive a reset link.",
